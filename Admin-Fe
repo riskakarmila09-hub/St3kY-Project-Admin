@@ -1,0 +1,473 @@
+--[[
+Ultimate Single-File Executor (Server + Client)
+- If run on the SERVER: creates RemoteEvent and server-side handlers.
+- If run on the CLIENT: builds Executor GUI (CmdBar, suggestions, auto-expand, /cmds popup)
+- Place as Script (server) AND/OR LocalScript (client) or use loadstring as you want.
+- Owner (permadmin) ID: 7383213042
+--]]
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
+
+local OWNER_USERID = 7383213042
+local REMOTES_FOLDER_NAME = "Executor_Remotes"
+local REMOTE_NAME = "ServerCommand"
+
+-- Ensure remotes folder & remote exist (server should create, client will wait/create if missing)
+local function ensureRemotes()
+    local folder = ReplicatedStorage:FindFirstChild(REMOTES_FOLDER_NAME)
+    if not folder then
+        folder = Instance.new("Folder")
+        folder.Name = REMOTES_FOLDER_NAME
+        folder.Parent = ReplicatedStorage
+    end
+    local rem = folder:FindFirstChild(REMOTE_NAME)
+    if not rem then
+        rem = Instance.new("RemoteEvent")
+        rem.Name = REMOTE_NAME
+        rem.Parent = folder
+    end
+    return folder, rem
+end
+
+-- =========================
+-- SERVER-SIDE: only runs if script executed server-side
+-- =========================
+if RunService:IsServer() then
+    local folder, RemoteServerCommand = ensureRemotes()
+    -- admin list & simple ban (in-memory)
+    local admins = {}
+    admins[OWNER_USERID] = true
+    local banned = {} -- userId -> expiry (0 = permanent)
+
+    local function findPlayer(arg)
+        if not arg then return nil end
+        local n = tonumber(arg)
+        if n then return Players:GetPlayerByUserId(n) end
+        arg = tostring(arg):lower()
+        for _,p in pairs(Players:GetPlayers()) do
+            if p.Name:lower() == arg or (p.DisplayName and p.DisplayName:lower() == arg) then return p end
+        end
+        for _,p in pairs(Players:GetPlayers()) do
+            if p.Name:lower():find(arg) or (p.DisplayName and p.DisplayName:lower():find(arg)) then return p end
+        end
+        return nil
+    end
+
+    local function isAdmin(userId) return admins[userId] == true end
+
+    -- PlayerAdded: check bans & server lock
+    Players.PlayerAdded:Connect(function(p)
+        local b = banned[p.UserId]
+        if b then
+            if b == 0 or os.time() < b then
+                p:Kick("You are banned.")
+                return
+            else
+                banned[p.UserId] = nil
+            end
+        end
+        if _G.ServerLocked then
+            p:Kick("Server is locked.")
+            return
+        end
+    end)
+
+    -- handle incoming server commands
+    RemoteServerCommand.OnServerEvent:Connect(function(sender, payload)
+        if type(payload) ~= "table" then return end
+        local cmd = tostring(payload.cmd or ""):lower()
+        local args = payload.args or {}
+
+        -- safety: ignore if sender banned
+        if banned[sender.UserId] then
+            local expiry = banned[sender.UserId]
+            if expiry == 0 or os.time() < expiry then
+                sender:Kick("Banned")
+                return
+            else
+                banned[sender.UserId] = nil
+            end
+        end
+
+        -- PERMADMIN (owner only)
+        if cmd == "permadmin" then
+            if sender.UserId ~= OWNER_USERID then return end
+            local t = findPlayer(args[1])
+            if t then admins[t.UserId] = true; StarterGui:SetCore("ChatMakeSystemMessage",{Text="Permadmin given to "..t.Name}) end
+            return
+        end
+
+        -- ADMIN / UNADMIN (admins)
+        if cmd == "admin" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1]); if t then admins[t.UserId] = true; StarterGui:SetCore("ChatMakeSystemMessage",{Text=sender.Name.." made "..t.Name.." admin"}) end
+            return
+        end
+        if cmd == "unadmin" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1]); if t then admins[t.UserId] = nil; StarterGui:SetCore("ChatMakeSystemMessage",{Text=sender.Name.." removed admin "..t.Name}) end
+            return
+        end
+
+        -- KICK
+        if cmd == "kick" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1]); if t then t:Kick("Kicked by "..sender.Name) end
+            return
+        end
+
+        -- BAN
+        if cmd == "ban" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1]); local minutes = tonumber(args[2]) or 0
+            if t then
+                local expiry = 0
+                if minutes > 0 then expiry = os.time() + minutes*60 end
+                banned[t.UserId] = expiry
+                t:Kick("Banned by "..sender.Name)
+            end
+            return
+        end
+
+        -- UNBAN (by userid number)
+        if cmd == "unban" then
+            if not isAdmin(sender.UserId) then return end
+            local n = tonumber(args[1]) or nil
+            if n and banned[n] then banned[n] = nil end
+            return
+        end
+
+        -- BRING / TO
+        if cmd == "bring" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1])
+            if t and t.Character and sender.Character and sender.Character:FindFirstChild("HumanoidRootPart") then
+                local hrp = sender.Character:FindFirstChild("HumanoidRootPart")
+                if t.Character.PrimaryPart then
+                    t.Character:SetPrimaryPartCFrame(hrp.CFrame + Vector3.new(0,2,0))
+                else
+                    local trg = t.Character:FindFirstChild("HumanoidRootPart")
+                    if trg then trg.CFrame = hrp.CFrame + Vector3.new(0,2,0) end
+                end
+            end
+            return
+        end
+        if cmd == "to" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1])
+            if t and t.Character and t.Character:FindFirstChild("HumanoidRootPart") and sender.Character and sender.Character.PrimaryPart then
+                sender.Character:SetPrimaryPartCFrame(t.Character.PrimaryPart.CFrame + Vector3.new(0,2,0))
+            end
+            return
+        end
+
+        -- KILLPLAYER / HEALPLAYER
+        if cmd == "killplayer" or cmd == "kill" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1]); if t and t.Character then local h = t.Character:FindFirstChildOfClass("Humanoid"); if h then h.Health = 0 end end
+            return
+        end
+        if cmd == "healplayer" or cmd == "heal" then
+            if not isAdmin(sender.UserId) then return end
+            local t = findPlayer(args[1]); if t and t.Character then local h = t.Character:FindFirstChildOfClass("Humanoid"); if h then h.Health = h.MaxHealth end end
+            return
+        end
+
+        -- SHUTDOWN
+        if cmd == "shutdown" then
+            if not isAdmin(sender.UserId) then return end
+            for _,p in pairs(Players:GetPlayers()) do p:Kick("Server shutdown by "..sender.Name) end
+            return
+        end
+
+        -- SERVER LOCK
+        if cmd == "serverlock" then
+            if not isAdmin(sender.UserId) then return end
+            _G.ServerLocked = true; StarterGui:SetCore("ChatMakeSystemMessage",{Text="Server locked by "..sender.Name})
+            return
+        end
+        if cmd == "unserverlock" then
+            if not isAdmin(sender.UserId) then return end
+            _G.ServerLocked = nil; StarterGui:SetCore("ChatMakeSystemMessage",{Text="Server unlocked by "..sender.Name})
+            return
+        end
+
+        -- ANNOUNCE / NOTIFY
+        if cmd == "announce" then
+            if not isAdmin(sender.UserId) then return end
+            local text = table.concat(args," ")
+            StarterGui:SetCore("ChatMakeSystemMessage",{Text="[ANNOUNCE] "..text; Color = Color3.fromRGB(200,200,255)})
+            return
+        end
+        if cmd == "notify" then
+            if not isAdmin(sender.UserId) then return end
+            local text = table.concat(args," ")
+            for _,p in pairs(Players:GetPlayers()) do p:SendNotification and p:SendNotification({Title="Notice", Text=text}) end
+            return
+        end
+
+        -- BTOOLS (example; attempt clone from ServerStorage/ReplicatedStorage)
+        if cmd == "btools" then
+            if not isAdmin(sender.UserId) then return end
+            local list = {"Hammer","Clone"} -- replace with actual tool names you have
+            for _,nm in ipairs(list) do
+                local found = game:GetService("ServerStorage"):FindFirstChild(nm) or ReplicatedStorage:FindFirstChild(nm)
+                if found then
+                    local copy = found:Clone()
+                    copy.Parent = sender.Backpack
+                end
+            end
+            return
+        end
+
+        -- extend handling here as needed...
+    end)
+
+    print("[Executor] Server handler ready")
+    return
+end
+
+-- =========================
+-- CLIENT-SIDE: runs if executed client-side
+-- =========================
+-- Below builds GUI and local command implementations. It uses the same RemoteEvent name.
+do
+    local folder, RemoteServerCommand = ensureRemotes() -- will create if missing (client create not allowed in some cases but will try)
+
+    -- Basic Commands registration (local + server types)
+    local Commands = {}
+    local Aliases = {}
+
+    local function reg(name, data)
+        data = data or {}
+        data.desc = data.desc or ""
+        data.defaultArgs = data.defaultArgs or ""
+        data.type = data.type or "local"
+        Commands[name:lower()] = data
+    end
+
+    -- Simple helper to get player/character
+    local function me() return Players.LocalPlayer end
+    local function getChar() return me() and me().Character end
+    local function getHumanoid() local c = getChar(); return c and c:FindFirstChildOfClass("Humanoid") end
+    local function getHRP() local c=getChar(); return c and c:FindFirstChild("HumanoidRootPart") end
+
+    -- Local state
+    local state = { fly=false, flyForce=nil, noclip=false, invisible=false, freecam=false, fcConn=nil }
+
+    -- Register a few example local commands (you can expand)
+    reg("fly", {type="local", desc="Terbang (on/off)", defaultArgs="on", func = function(arg)
+        arg = tostring(arg or "on"):lower()
+        if arg == "on" then
+            if state.fly then return "Fly already on" end
+            local hrp = getHRP() if not hrp then return "No character" end
+            state.fly = true
+            local bv = Instance.new("BodyVelocity"); bv.Name="ExecFly"; bv.MaxForce=Vector3.new(1e5,1e5,1e5); bv.Velocity=Vector3.new(); bv.Parent=hrp; state.flyForce=bv
+            spawn(function()
+                while state.fly and state.flyForce and state.flyForce.Parent do
+                    local move = Vector3.new()
+                    local cam = workspace.CurrentCamera
+                    if UserInputService:IsKeyDown(Enum.KeyCode.W) then move = move + cam.CFrame.LookVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.S) then move = move - cam.CFrame.LookVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.A) then move = move - cam.CFrame.RightVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.D) then move = move + cam.CFrame.RightVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then move = move + Vector3.new(0,1,0) end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then move = move - Vector3.new(0,1,0) end
+                    if move.Magnitude>0 then move = move.Unit*60 end
+                    if state.flyForce and state.flyForce.Parent then state.flyForce.Velocity = move end
+                    wait(0.03)
+                end
+                if state.flyForce and state.flyForce.Parent then state.flyForce:Destroy() end
+            end)
+            return "Fly ON"
+        else
+            state.fly = false
+            if state.flyForce and state.flyForce.Parent then state.flyForce:Destroy() end
+            state.flyForce = nil
+            return "Fly OFF"
+        end
+    end})
+
+    reg("noclip", {type="local", desc="Noclip client-only", defaultArgs="on", func = function(arg)
+        arg = tostring(arg or "on"):lower()
+        if arg=="on" then
+            if state.noclip then return "Noclip already on" end
+            state.noclip = true
+            local c = getChar()
+            if c then for _,part in ipairs(c:GetDescendants()) do if part:IsA("BasePart") and part.CanCollide then part:SetAttribute("ExecOldCanCollide", true); part.CanCollide=false end end end
+            return "Noclip ON"
+        else
+            state.noclip = false
+            local c = getChar()
+            if c then for _,part in ipairs(c:GetDescendants()) do if part:IsA("BasePart") and part:GetAttribute("ExecOldCanCollide") then part.CanCollide=true; part:SetAttribute("ExecOldCanCollide", nil) end end end
+            return "Noclip OFF"
+        end
+    end})
+
+    reg("invisible", {type="local", desc="Invisible client-only", defaultArgs="on", func=function(arg)
+        arg = tostring(arg or "on"):lower()
+        local c = getChar()
+        if arg=="on" then
+            if state.invisible then return "Invisible already on" end
+            state.invisible = true
+            if c then for _,v in ipairs(c:GetDescendants()) do if v:IsA("BasePart") then v.LocalTransparencyModifier = 1 end; if v:IsA("Decal") then v.Transparency = 1 end; if v:IsA("BillboardGui") or v:IsA("SurfaceGui") then v.Enabled=false end end end
+            return "Invisible ON"
+        else
+            state.invisible = false
+            if c then for _,v in ipairs(c:GetDescendants()) do if v:IsA("BasePart") then v.LocalTransparencyModifier = 0 end; if v:IsA("Decal") then v.Transparency = 0 end; if v:IsA("BillboardGui") or v:IsA("SurfaceGui") then v.Enabled=true end end end
+            return "Invisible OFF"
+        end
+    end})
+
+    -- register many server-type commands quickly (server will handle)
+    local serverCommands = {"kick","ban","unban","permadmin","admin","unadmin","bring","to","killplayer","healplayer","shutdown","serverlock","unserverlock","announce","notify","btools"}
+    for _,v in ipairs(serverCommands) do reg(v, {type="server", desc="(server) "..v}) end
+
+    -- utility: cmds popup
+    reg("cmds", {type="local", desc="Show popup with all commands", func=function()
+        local existing = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui") and Players.LocalPlayer.PlayerGui:FindFirstChild("CmdsPopup")
+        if existing then existing:Destroy() end
+        local pg = Players.LocalPlayer.PlayerGui
+        local popup = Instance.new("ScreenGui", pg); popup.Name="CmdsPopup"; popup.ResetOnSpawn=false
+        local frame = Instance.new("Frame", popup); frame.Size=UDim2.new(0,520,0,360); frame.Position=UDim2.new(0.5,-260,0.5,-180); frame.BackgroundColor3=Color3.fromRGB(15,20,36); frame.Active=true; frame.Draggable=true; Instance.new("UICorner", frame).CornerRadius=UDim.new(0,10)
+        local title = Instance.new("TextLabel", frame); title.Size=UDim2.new(1,0,0,34); title.BackgroundTransparency=1; title.Text="Available Commands"; title.Font=Enum.Font.GothamBold; title.TextSize=18; title.TextColor3=Color3.fromRGB(240,240,240)
+        local closeBtn = Instance.new("TextButton", frame); closeBtn.Size=UDim2.new(0,28,0,28); closeBtn.Position=UDim2.new(1,-36,0,4); closeBtn.Text="X"; closeBtn.Font=Enum.Font.GothamBold; closeBtn.TextColor3=Color3.fromRGB(240,240,240); closeBtn.BackgroundColor3=Color3.fromRGB(120,40,40); Instance.new("UICorner", closeBtn).CornerRadius=UDim.new(0,6)
+        local scroll = Instance.new("ScrollingFrame", frame); scroll.Size=UDim2.new(1,-12,1,-44); scroll.Position=UDim2.new(0,6,0,38); scroll.BackgroundTransparency=1; scroll.ScrollBarThickness=6; scroll.AutomaticCanvasSize=Enum.AutomaticSize.Y
+        local layout = Instance.new("UIListLayout", scroll); layout.Padding=UDim.new(0,6)
+        for name,info in pairs(Commands) do
+            local row = Instance.new("TextLabel", scroll)
+            row.Size = UDim2.new(1, -6, 0, 22)
+            row.BackgroundTransparency = 1
+            row.TextXAlignment = Enum.TextXAlignment.Left
+            row.Font = Enum.Font.Gotham
+            row.TextSize = 14
+            row.TextColor3 = Color3.fromRGB(230,230,230)
+            row.Text = "/"..name.." "..(info.defaultArgs or "").." — "..(info.desc or "")
+        end
+        closeBtn.MouseButton1Click:Connect(function() popup:Destroy() end)
+        return "Opened commands popup"
+    end})
+
+    reg("help", {type="local", desc="Help for a command", defaultArgs="<command>", func=function(arg)
+        arg = tostring(arg or ""):lower()
+        local info = Commands[arg]
+        if not info then return "Unknown command: "..arg end
+        return ("/"..arg.." "..(info.defaultArgs or "").." — "..(info.desc or ""))
+    end})
+
+    reg("clear", {type="local", desc="Clear small feedback", func=function() local f = Players.LocalPlayer.PlayerGui:FindFirstChild("ExecFeedback"); if f then f:Destroy(); return "Cleared" end return "Nothing to clear" end})
+
+    -- =========================
+    -- GUI BUILD
+    -- =========================
+    local pg = Players.LocalPlayer:WaitForChild("PlayerGui")
+    local GUI_NAME = "UltimateExecutorGUI_Client"
+    if pg:FindFirstChild(GUI_NAME) then pg:FindFirstChild(GUI_NAME):Destroy() end
+    local screenGui = Instance.new("ScreenGui", pg); screenGui.Name = GUI_NAME; screenGui.ResetOnSpawn=false
+    local bar = Instance.new("Frame", screenGui); bar.Size = UDim2.new(0,540,0,56); bar.Position = UDim2.new(0.5,-270,0.03,0); bar.AnchorPoint = Vector2.new(0.5,0); bar.BackgroundColor3 = Color3.fromRGB(10,18,36); bar.Active=true; bar.Draggable=true; Instance.new("UICorner", bar).CornerRadius = UDim.new(0,8)
+    local txt = Instance.new("TextBox", bar); txt.Size=UDim2.new(1,-140,0,36); txt.Position=UDim2.new(0,8,0,8); txt.PlaceholderText="Type /command or player..."; txt.BackgroundTransparency=0.9; txt.TextColor3=Color3.fromRGB(230,230,230); txt.Font=Enum.Font.Gotham; txt.TextSize=14; txt.ClearTextOnFocus=false
+    local execBtn = Instance.new("TextButton", bar); execBtn.Size=UDim2.new(0,120,0,36); execBtn.Position=UDim2.new(1,-128,0,8); execBtn.Text="Execute"; execBtn.Font=Enum.Font.GothamBold; execBtn.TextSize=14; execBtn.BackgroundColor3 = Color3.fromRGB(18,90,160); execBtn.TextColor3=Color3.fromRGB(240,240,240); Instance.new("UICorner", execBtn).CornerRadius=UDim.new(0,6)
+    local feedback = Instance.new("TextLabel", bar); feedback.Size=UDim2.new(1,-16,0,14); feedback.Position=UDim2.new(0,8,1,-16); feedback.BackgroundTransparency=1; feedback.Font=Enum.Font.Gotham; feedback.TextSize=12; feedback.TextColor3=Color3.fromRGB(180,180,180); feedback.Text="Executor ready"
+    -- suggestions
+    local suggFrame = Instance.new("Frame", screenGui); suggFrame.Size=UDim2.new(0,540,0,0); suggFrame.Position=UDim2.new(0.5,-270,0.03,60); suggFrame.BackgroundTransparency=1
+    local suggList = Instance.new("ScrollingFrame", suggFrame); suggList.Size=UDim2.new(1,0,1,0); suggList.BackgroundTransparency=1; suggList.ScrollBarThickness=6; suggList.CanvasSize=UDim2.new(0,0,0,0); suggList.AutomaticCanvasSize=Enum.AutomaticSize.Y
+    local suggLayout = Instance.new("UIListLayout", suggList); suggLayout.Padding = UDim.new(0,4)
+    local function clearSuggestions()
+        for _,v in pairs(suggList:GetChildren()) do if v:IsA("TextButton") or v:IsA("Frame") then v:Destroy() end end
+        suggFrame.Size = UDim2.new(0,540,0,0)
+    end
+
+    -- autoExpand (command or player)
+    local function autoExpandWord(w)
+        if not w then return w end
+        local s = tostring(w):gsub("^/",""):match("^%s*(.-)%s*$") or ""
+        if s=="" then return w end
+        local lower = s:lower()
+        -- alias
+        if Aliases[lower] then return Aliases[lower] end
+        -- command match
+        for name,_ in pairs(Commands) do
+            if name:sub(1,#lower) == lower then return name end
+        end
+        -- player match
+        for _,p in pairs(Players:GetPlayers()) do
+            if p.Name:lower():sub(1,#lower) == lower then return p.Name end
+            if p.DisplayName and p.DisplayName:lower():sub(1,#lower) == lower then return p.Name end
+        end
+        return w
+    end
+
+    -- build suggestions (commands + players)
+    local function buildSuggestions(text)
+        clearSuggestions()
+        text = tostring(text or "")
+        local s = text:gsub("^/",""):match("^(%S*)") or ""
+        if s == "" then return end
+        local sLower = s:lower()
+        local rows = 0
+        for name,info in pairs(Commands) do
+            if name:sub(1,#sLower) == sLower then
+                rows = rows + 1
+                local btn = Instance.new("TextButton", suggList)
+                btn.Size = UDim2.new(1,-8,0,28); btn.Position = UDim2.new(0,4,0,(rows-1)*32)
+                btn.BackgroundColor3 = Color3.fromRGB(18,26,44); btn.Text = "/"..name.." "..(info.defaultArgs or ""); btn.Font = Enum.Font.Gotham; btn.TextSize=14; btn.TextColor3=Color3.fromRGB(230,230,230)
+                Instance.new("UICorner", btn).CornerRadius = UDim.new(0,6)
+                btn.MouseButton1Click:Connect(function() txt.Text = name; clearSuggestions(); txt:CaptureFocus() end)
+            end
+        end
+        for _,p in pairs(Players:GetPlayers()) do
+            if p.Name:lower():sub(1,#sLower) == sLower or (p.DisplayName and p.DisplayName:lower():sub(1,#sLower) == sLower) then
+                rows = rows + 1
+                local btn = Instance.new("TextButton", suggList)
+                btn.Size = UDim2.new(1,-8,0,28); btn.Position = UDim2.new(0,4,0,(rows-1)*32)
+                btn.BackgroundColor3 = Color3.fromRGB(30,30,60); btn.Text = p.Name; btn.Font = Enum.Font.Gotham; btn.TextSize=14; btn.TextColor3=Color3.fromRGB(220,220,220)
+                Instance.new("UICorner", btn).CornerRadius = UDim.new(0,6)
+                btn.MouseButton1Click:Connect(function() txt.Text = p.Name; clearSuggestions(); txt:CaptureFocus() end)
+            end
+        end
+        if rows > 0 then suggFrame.Size = UDim2.new(0,540,0, math.min(32*rows, 8*32)) end
+    end
+
+    -- parse & run
+    local function parseAndRun(text)
+        text = tostring(text or ""):match("^%s*(.-)%s*$") or ""
+        if text == "" then feedback.Text = "No command"; return end
+        if text:sub(1,1) == "/" then text = text:sub(2) end
+        local parts = {}
+        for w in text:gmatch("%S+") do table.insert(parts, w) end
+        if #parts == 0 then feedback.Text = "No command"; return end
+        for i=1,#parts do parts[i] = autoExpandWord(parts[i]) end
+        local cmd = parts[1]:lower()
+        local args = {}
+        for i=2,#parts do table.insert(args, parts[i]) end
+        if Aliases[cmd] then cmd = Aliases[cmd] end
+        local entry = Commands[cmd]
+        if entry then
+            if entry.type == "local" and entry.func then
+                local ok,res = pcall(function() return entry.func(table.concat(args," ")) end)
+                if ok then feedback.Text = tostring(res or "OK") else feedback.Text = "Error: "..tostring(res) end
+            else
+                -- server command
+                RemoteServerCommand:FireServer({cmd = cmd, args = args})
+                feedback.Text = "Server command sent: "..cmd
+            end
+        else
+            feedback.Text = "Command not found: "..cmd
+        end
+    end
+
+    -- UI events
+    execBtn.MouseButton1Click:Connect(function() parseAndRun(txt.Text); txt.Text=""; clearSuggestions() end)
+    txt.FocusLost:Connect(function(enter) if enter then parseAndRun(txt.Text); txt.Text=""; clearSuggestions() end end)
+    txt:GetPropertyChangedSignal("Text"):Connect(function() buildSuggestions(txt.Text) end)
+
+    -- chat integration
+    Players.LocalPlayer.Chatted:Connect(function(msg) if msg and msg:sub(1,1)=="/" then parseAndRun(msg) end end)
+
+    -- ready
+    feedback.Text = "Executor ready (type /cmds)"
+    print("[Executor] Client GUI ready")
+end
